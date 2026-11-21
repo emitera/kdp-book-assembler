@@ -203,6 +203,36 @@ INSERT INTO public.healthcheck (id, note)
 VALUES ('birdy_ping', 'Initial healthcheck seed')
 ON CONFLICT (id) DO NOTHING;
 
+-- RPC Stored Procedure: Executes explicit PostgreSQL transaction and touches tables
+CREATE OR REPLACE FUNCTION public.keep_alive_ping()
+RETURNS json
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+  v_profiles_count int := 0;
+  v_licenses_count int := 0;
+BEGIN
+  -- 1. Update healthcheck row
+  UPDATE public.healthcheck 
+  SET last_ping = timezone('utc'::text, now())
+  WHERE id = 'birdy_ping';
+
+  -- 2. Read count from core tables to register Postgres read transactions
+  SELECT count(*) INTO v_profiles_count FROM public.profiles;
+  SELECT count(*) INTO v_licenses_count FROM public.desktop_licenses;
+
+  RETURN json_build_object(
+    'status', 'ok',
+    'timestamp', timezone('utc'::text, now()),
+    'profiles_count', v_profiles_count,
+    'licenses_count', v_licenses_count
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.keep_alive_ping() TO anon, authenticated, service_role;
+
 -- ==============================================================================
 -- 8. TRIGGER: Automatic New User Registration
 -- Anti-Privilege Escalation: Role is ALWAYS 'user', never trusting client metadata

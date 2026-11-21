@@ -2,13 +2,14 @@ name: Supabase Keep-Alive Ping
 
 on:
   schedule:
-    # Runs at 05:00 UTC every 2 days (Supabase free tier pauses after 7 days of inactivity)
-    - cron: '0 5 */2 * *'
+    # Runs twice daily at 04:30 and 16:30 UTC to guarantee uninterrupted activity
+    # (Supabase free tier projects pause after 7 days of inactivity)
+    - cron: '30 4,16 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub Actions UI
 
 jobs:
   keepalive:
-    name: Supabase DB Keep-Alive Ping
+    name: Supabase Multi-Service Keep-Alive Ping
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -21,7 +22,7 @@ jobs:
         with:
           node-version: 20
 
-      - name: Execute Keep-Alive Script
+      - name: Execute Multi-Service Keep-Alive Script
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}

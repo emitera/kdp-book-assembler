@@ -185,9 +185,21 @@ export default function AdminPanel() {
         })
       });
 
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_) {
+        // Non-JSON response (e.g. 404 Not Found or 502 Bad Gateway)
+      }
+
       if (!res.ok || data.error) {
-        setCreateUserError(data.error || 'Failed to create user');
+        if (res.status === 404) {
+          setCreateUserError('Эндпоинт /api/admin/create-user не найден (404). Cloudflare Worker требует повторного деплоя.');
+        } else if (res.status === 401 || res.status === 403) {
+          setCreateUserError(data.error || 'Доступ запрещен: требуется сессия администратора.');
+        } else {
+          setCreateUserError(data.error || `Ошибка сервера (${res.status}: ${res.statusText || 'Server Error'})`);
+        }
       } else {
         setIsAddUserModalOpen(false);
         setNewEmail('');
@@ -200,7 +212,7 @@ export default function AdminPanel() {
         fetchUsersAndSettings();
       }
     } catch (err) {
-      setCreateUserError('Network error while creating user');
+      setCreateUserError(err.message || 'Сетевая ошибка при обращении к серверу');
     } finally {
       setCreatingUser(false);
     }
