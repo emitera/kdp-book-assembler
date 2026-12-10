@@ -1,5 +1,5 @@
 -- ==============================================================================
--- BIRDY PAGES (KDP BOOK ASSEMBLER) - COMPLETE UNIFIED BACKEND DATABASE SCHEMA
+-- BIRDY PAGES (KDP BOOK ASSEMBLER) - COMPLETE UNIFIED SUPABASE DATABASE SCHEMA
 -- Single Source of Truth DDL with Hardened RLS, Anti-Escalation & Keep-Alive
 -- ==============================================================================
 
@@ -11,16 +11,21 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 -- 1. HELPER FUNCTIONS
 -- ==============================================================================
 
--- Fast, cached admin check function (bypasses RLS recursion)
+-- Fast, cached admin check function (bypasses RLS recursion, fixed search_path)
 CREATE OR REPLACE FUNCTION public.is_admin()
-RETURNS BOOLEAN AS $$
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+STABLE
+SET search_path = public, pg_temp
+AS $$
 BEGIN
   RETURN EXISTS (
     SELECT 1 FROM public.profiles
     WHERE id = auth.uid() AND role = 'admin'
   );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER STABLE;
+$$;
 
 -- ==============================================================================
 -- 2. TABLE: public.profiles
@@ -49,6 +54,8 @@ CREATE POLICY "Allow select profiles"
   USING (auth.uid() = id OR public.is_admin());
 
 -- Update policy: Only Admin or backend service_role can update profiles
+DROP POLICY IF EXISTS "Users can update own profile" ON public.profiles;
+DROP POLICY IF EXISTS "Users can update their own profile" ON public.profiles;
 DROP POLICY IF EXISTS "Allow update profiles" ON public.profiles;
 CREATE POLICY "Allow update profiles"
   ON public.profiles FOR UPDATE
@@ -57,6 +64,7 @@ CREATE POLICY "Allow update profiles"
 
 -- ==============================================================================
 -- 3. TABLE: public.payment_settings (Paddle Exclusive MoR Settings)
+-- STRICTLY PRIVATE: Contains paddle_api_key; public frontend fetches safe subset via Worker API
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.payment_settings (
   id TEXT PRIMARY KEY DEFAULT 'global',
@@ -73,12 +81,9 @@ CREATE TABLE IF NOT EXISTS public.payment_settings (
 ALTER TABLE public.payment_settings ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Public read payment settings" ON public.payment_settings;
-CREATE POLICY "Public read payment settings"
-  ON public.payment_settings FOR SELECT
-  USING (true);
-
 DROP POLICY IF EXISTS "Admins update payment settings" ON public.payment_settings;
-CREATE POLICY "Admins update payment settings"
+DROP POLICY IF EXISTS "Admins manage payment settings" ON public.payment_settings;
+CREATE POLICY "Admins manage payment settings"
   ON public.payment_settings FOR ALL
   USING (public.is_admin() OR auth.role() = 'service_role')
   WITH CHECK (public.is_admin() OR auth.role() = 'service_role');
@@ -150,6 +155,7 @@ CREATE POLICY "Admins manage desktop licenses"
 
 -- ==============================================================================
 -- 6. TABLE: public.support_tickets (Support Inbox & Issue Tracker)
+-- Inserts are gated through the rate-limited Backend Worker API (service_role)
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.support_tickets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -167,9 +173,10 @@ CREATE TABLE IF NOT EXISTS public.support_tickets (
 ALTER TABLE public.support_tickets ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Anyone can submit support tickets" ON public.support_tickets;
-CREATE POLICY "Anyone can submit support tickets"
+DROP POLICY IF EXISTS "Service role or admin insert support tickets" ON public.support_tickets;
+CREATE POLICY "Service role or admin insert support tickets"
   ON public.support_tickets FOR INSERT
-  WITH CHECK (true);
+  WITH CHECK (public.is_admin() OR auth.role() = 'service_role');
 
 DROP POLICY IF EXISTS "Users can view own support tickets" ON public.support_tickets;
 CREATE POLICY "Users can view own support tickets"
@@ -183,7 +190,7 @@ CREATE POLICY "Admins can update support tickets"
   WITH CHECK (public.is_admin() OR auth.role() = 'service_role');
 
 -- ==============================================================================
--- 7. TABLE: public.healthcheck (Supabase Anti-Pause System)
+-- 7. TABLE: public.healthcheck (Supabase Anti-Pause System — service_role only)
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.healthcheck (
   id TEXT PRIMARY KEY DEFAULT 'birdy_ping',
@@ -194,46 +201,130 @@ CREATE TABLE IF NOT EXISTS public.healthcheck (
 ALTER TABLE public.healthcheck ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Public read and ping healthcheck" ON public.healthcheck;
-CREATE POLICY "Public read and ping healthcheck"
+DROP POLICY IF EXISTS "Allow select healthcheck" ON public.healthcheck;
+DROP POLICY IF EXISTS "Allow insert healthcheck" ON public.healthcheck;
+DROP POLICY IF EXISTS "Allow update healthcheck" ON public.healthcheck;
+DROP POLICY IF EXISTS "Service role manages healthcheck" ON public.healthcheck;
+CREATE POLICY "Service role manages healthcheck"
   ON public.healthcheck FOR ALL
-  USING (true)
-  WITH CHECK (true);
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
 
 INSERT INTO public.healthcheck (id, note)
 VALUES ('birdy_ping', 'Initial healthcheck seed')
 ON CONFLICT (id) DO NOTHING;
 
+-- RPC Stored Procedure: Executes explicit PostgreSQL transaction (service_role only)
+CREATE OR REPLACE FUNCTION public.keep_alive_ping()
+RETURNS json
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_profiles_count int := 0;
+  v_licenses_count int := 0;
+BEGIN
+  UPDATE public.healthcheck
+  SET last_ping = timezone('utc'::text, now())
+  WHERE id = 'birdy_ping';
+
+  SELECT count(*) INTO v_profiles_count FROM public.profiles;
+  SELECT count(*) INTO v_licenses_count FROM public.desktop_licenses;
+
+  RETURN json_build_object(
+    'status', 'ok',
+    'timestamp', timezone('utc'::text, now()),
+    'profiles_count', v_profiles_count,
+    'licenses_count', v_licenses_count
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.keep_alive_ping() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.keep_alive_ping() TO service_role;
+
 -- ==============================================================================
--- 8. TRIGGER: Automatic New User Registration
+-- 8. TABLE: public.processed_webhook_events (Paddle Webhook Idempotency)
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.processed_webhook_events (
+  event_id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+ALTER TABLE public.processed_webhook_events ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Service role manages webhook events" ON public.processed_webhook_events;
+CREATE POLICY "Service role manages webhook events"
+  ON public.processed_webhook_events FOR ALL
+  USING (auth.role() = 'service_role')
+  WITH CHECK (auth.role() = 'service_role');
+
+-- ==============================================================================
+-- 9. ATOMIC CREDIT CONSUMPTION RPC (service_role only)
+-- ==============================================================================
+CREATE OR REPLACE FUNCTION public.consume_generation_credit(p_user_id UUID)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_remaining INTEGER;
+BEGIN
+  UPDATE public.profiles
+  SET generation_credits = generation_credits - 1,
+      updated_at = timezone('utc'::text, now())
+  WHERE id = p_user_id AND generation_credits > 0
+  RETURNING generation_credits INTO v_remaining;
+
+  IF NOT FOUND THEN
+    RETURN -1;
+  END IF;
+
+  RETURN v_remaining;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.consume_generation_credit(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.consume_generation_credit(UUID) TO service_role;
+
+-- ==============================================================================
+-- 10. TRIGGER: Automatic New User Registration
 -- Anti-Privilege Escalation: Role is ALWAYS 'user', never trusting client metadata
 -- ==============================================================================
 CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
 BEGIN
   INSERT INTO public.profiles (
-    id, 
-    email, 
-    role, 
-    subscription_status, 
-    generation_credits, 
-    has_lifetime_access, 
+    id,
+    email,
+    role,
+    subscription_status,
+    generation_credits,
+    has_lifetime_access,
     is_lifetime_free
   )
   VALUES (
-    NEW.id, 
-    COALESCE(NEW.email, ''), 
-    'user', -- Strictly 'user'! Prevents privilege escalation
-    'free', 
-    0, 
-    false, 
+    NEW.id,
+    COALESCE(NEW.email, ''),
+    'user',
+    'free',
+    0,
+    false,
     false
   )
-  ON CONFLICT (id) DO UPDATE 
+  ON CONFLICT (id) DO UPDATE
   SET email = EXCLUDED.email;
-  
+
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created

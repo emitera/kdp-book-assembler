@@ -125,9 +125,7 @@ export const AppProvider = ({ children }) => {
   const [spineTextDirection, setSpineTextDirection] = useState('top-to-bottom'); // 'top-to-bottom' | 'bottom-to-top'
   const [spineImage, setSpineImage] = useState(null); // File & preview URL
 
-  // Anti-piracy / Billing State
-  const [proToken, setProToken] = useState(() => localStorage.getItem('kdp_pro_token') || null);
-  const [oneTimeProjectPass, setOneTimeProjectPass] = useState(false);
+  // Anti-piracy / Billing State (derived strictly from server-verified Supabase profile)
   const [checkoutStatus, setCheckoutStatus] = useState('idle'); // 'idle' | 'pending' | 'error'
 
   // Enforce KDP rules and cascading properties dependencies
@@ -171,8 +169,26 @@ export const AppProvider = ({ children }) => {
   };
   const activePaperType = PAPER_TYPES.find(p => p.id === paperTypeId) || PAPER_TYPES[0];
 
-  // Derive if we are running in Demo Mode (lifetime free or active sub bypasses paywall)
-  const isDemoMode = !proToken && !oneTimeProjectPass && !(userProfile?.is_lifetime_free === true || userProfile?.subscription_status === 'pro');
+  // Derive Pro / Demo status strictly from verified Supabase userProfile (never from localStorage)
+  const isSubscriptionActive = Boolean(
+    userProfile &&
+    ['monthly', 'yearly', 'pro'].includes(userProfile.subscription_status) &&
+    (!userProfile.subscription_expires_at || new Date(userProfile.subscription_expires_at) > new Date())
+  );
+
+  const hasUnlimitedPro = Boolean(
+    user &&
+    userProfile && (
+      userProfile.role === 'admin' ||
+      userProfile.is_lifetime_free === true ||
+      userProfile.has_lifetime_access === true ||
+      userProfile.subscription_status === 'lifetime' ||
+      isSubscriptionActive
+    )
+  );
+
+  const hasGenerationCredits = Boolean(user && (userProfile?.generation_credits || 0) > 0);
+  const isDemoMode = !hasUnlimitedPro && !hasGenerationCredits;
 
   // Fetch profile details from Supabase
   const fetchUserProfile = async (currentUser) => {
@@ -234,54 +250,72 @@ export const AppProvider = ({ children }) => {
     setLanguage(lng);
   };
 
-  // Persist JWT token to LocalStorage
+  // Clear legacy unverified localStorage token if present
   useEffect(() => {
-    if (proToken) {
-      localStorage.setItem('kdp_pro_token', proToken);
-    } else {
+    try {
       localStorage.removeItem('kdp_pro_token');
+    } catch {
+      // Ignore storage errors
     }
-  }, [proToken]);
+  }, []);
 
-  // Handle URL redirect query parameters after successful payment
+  // Handle URL redirect query parameters after successful payment (re-fetch verified profile from DB)
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
     const paymentStatus = urlParams.get('payment');
-    const returnedProjectId = urlParams.get('projectId');
 
-    if (paymentStatus === 'success' && returnedProjectId) {
+    if (paymentStatus === 'success') {
       window.history.replaceState({}, document.title, window.location.pathname);
-      
-      const fetchProjectToken = async () => {
+
+      const refreshAfterPayment = async () => {
         setCheckoutStatus('pending');
         try {
-          const response = await fetch(`${API_URL}/api/get-token`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ projectId: returnedProjectId })
-          });
-          
-          if (response.ok) {
-            const data = await response.json();
-            if (data.token) {
-              setProToken(data.token);
-              setOneTimeProjectPass(true);
-              setCheckoutStatus('idle');
-            } else {
-              setCheckoutStatus('error');
-            }
-          } else {
-            setCheckoutStatus('error');
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.user) {
+            await fetchUserProfile(session.user);
           }
+          setCheckoutStatus('idle');
         } catch (err) {
-          console.error('Failed to retrieve project pass token:', err);
+          console.error('Failed to refresh profile after payment:', err);
           setCheckoutStatus('error');
         }
       };
-      
-      fetchProjectToken();
+
+      refreshAfterPayment();
     }
   }, []);
+
+  // Server-side entitlement check and atomic credit consumption before full PDF export
+  const consumeGenerationCredit = async () => {
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) {
+        return { ok: false, error: 'Please sign in to export in Pro mode.' };
+      }
+
+      const res = await fetch(`${API_URL}/api/user/consume-credit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${session.access_token}`
+        }
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.authorized) {
+        return { ok: false, error: data.error || 'Active Pro subscription or generation credit required.' };
+      }
+
+      if (!data.unlimited && typeof data.remainingCredits === 'number') {
+        setUserProfile(prev => prev ? { ...prev, generation_credits: data.remainingCredits } : prev);
+      }
+
+      return { ok: true, unlimited: Boolean(data.unlimited), remainingCredits: data.remainingCredits };
+    } catch (err) {
+      console.error('Entitlement check error:', err);
+      return { ok: false, error: 'Unable to verify subscription status with server.' };
+    }
+  };
 
   // Clean up Blob URLs when files are removed or updated
   const revokeFilePreview = (fileState) => {
@@ -527,12 +561,11 @@ export const AppProvider = ({ children }) => {
     setSpineColor('#FFFFFF');
     setSpineTextColor('#000000');
     setSpineTextDirection('top-to-bottom');
-    setOneTimeProjectPass(false);
     setBindingType('paperback');
     setCoverType('parts');
   };
 
-  const handlePurchaseProjectPass = async (email, provider = 'paypal', planType = 'one_time', amount = 9.99) => {
+  const handlePurchaseProjectPass = async (email, provider = 'paddle', planType = 'one_time') => {
     try {
       setCheckoutStatus('pending');
       let normalizedType = 'project_pass';
@@ -542,21 +575,26 @@ export const AppProvider = ({ children }) => {
         normalizedType = 'subscription_yearly';
       }
 
+      const headers = { 'Content-Type': 'application/json' };
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        headers['Authorization'] = `Bearer ${session.access_token}`;
+      }
+
       const response = await fetch(`${API_URL}/api/create-checkout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           email,
           projectId,
-          userId: user?.id || null,
           type: normalizedType,
-          provider,
-          amount: parseFloat(amount)
+          provider: 'paddle'
         })
       });
 
       if (!response.ok) {
-        throw new Error('Checkout API call failed');
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || 'Checkout API call failed');
       }
 
       const data = await response.json();
@@ -642,18 +680,17 @@ export const AppProvider = ({ children }) => {
     setSpineTextColor,
     spineTextDirection,
     setSpineTextDirection,
-    proToken,
-    setProToken,
-    oneTimeProjectPass,
-    setOneTimeProjectPass,
     checkoutStatus,
     
     // Derived
     activeTrimSize,
     activePaperType,
+    hasUnlimitedPro,
+    hasGenerationCredits,
     isDemoMode,
     
     // Actions
+    consumeGenerationCredit,
     setFrontCover: handleSetFrontCover,
     setBackCover: handleSetBackCover,
     setFullCover: handleSetFullCover,

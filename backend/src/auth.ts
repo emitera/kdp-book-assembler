@@ -2,20 +2,25 @@ import { SignJWT } from 'jose';
 import { getSupabaseClient } from './db';
 
 /**
- * Signs a custom JWT token that the frontend uses to verify Pro status.
+ * Signs a custom JWT token for verified Pro status.
  * Uses 'jose' which runs on Cloudflare Workers native Web Crypto API.
+ * Fail-closed: throws if JWT_SECRET is not configured.
  */
 export async function generateProJWT(
-  env: { JWT_SECRET: string }, 
-  payload: { 
-    userId?: string; 
-    projectId?: string; 
-    email: string; 
+  env: { JWT_SECRET?: string },
+  payload: {
+    userId?: string;
+    projectId?: string;
+    email: string;
     type: 'subscription' | 'project_pass';
   }
 ) {
-  const secret = new TextEncoder().encode(env.JWT_SECRET || 'temporary-dev-jwt-secret-key-987654321');
-  
+  if (!env.JWT_SECRET || env.JWT_SECRET.trim().length < 16) {
+    throw new Error('Server misconfiguration: JWT_SECRET is not securely configured');
+  }
+
+  const secret = new TextEncoder().encode(env.JWT_SECRET);
+
   // Set expiration: 1 day for one-time passes, 30 days for subscriptions
   const expiration = payload.type === 'project_pass' ? '24h' : '30d';
 
@@ -33,26 +38,30 @@ export async function generateProJWT(
  * Calls Supabase auth to get the verified user profile.
  */
 export async function verifyUserSession(
-  env: { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string }, 
+  env: { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string },
   authHeader?: string
 ) {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
   }
 
-  const token = authHeader.split(' ')[1];
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return null;
+  }
+
   const supabase = getSupabaseClient(env);
 
   const { data: { user }, error } = await supabase.auth.getUser(token);
   if (error || !user) {
-    console.error('Session validation failed:', error);
+    console.error('Session validation failed:', error?.message || 'Invalid token');
     return null;
   }
 
   return user;
 }
 
-export type AdminVerificationResult = 
+export type AdminVerificationResult =
   | { authorized: true; user: any; profile: any }
   | { authorized: false; status: 401 | 403; error: string };
 
@@ -60,7 +69,7 @@ export type AdminVerificationResult =
  * Verifies that the requester has a valid Supabase session AND an 'admin' role in the profiles table.
  */
 export async function verifyAdminUser(
-  env: { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string }, 
+  env: { SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string },
   authHeader?: string
 ): Promise<AdminVerificationResult> {
   const user = await verifyUserSession(env, authHeader);
@@ -76,7 +85,7 @@ export async function verifyAdminUser(
     .single();
 
   if (error || !profile) {
-    console.error('Admin verification profile lookup failed:', error);
+    console.error('Admin verification profile lookup failed:', error?.message);
     return { authorized: false, status: 403, error: 'Forbidden: Profile not found' };
   }
 
@@ -109,7 +118,7 @@ export async function verifyPaddleWebhookSignature(
   secretKey?: string
 ): Promise<boolean> {
   if (!secretKey) {
-    console.warn('[Paddle Webhook] PADDLE_WEBHOOK_SECRET is not configured.');
+    console.error('[Paddle Webhook] PADDLE_WEBHOOK_SECRET is not configured.');
     return false;
   }
   if (!signatureHeader) {
@@ -121,7 +130,10 @@ export async function verifyPaddleWebhookSignature(
   const hashes: string[] = [];
 
   for (const part of parts) {
-    const [k, v] = part.split('=');
+    const eqIndex = part.indexOf('=');
+    if (eqIndex === -1) continue;
+    const k = part.slice(0, eqIndex);
+    const v = part.slice(eqIndex + 1);
     if (k === 'ts') ts = v;
     if (k === 'h1' && v) hashes.push(v);
   }
@@ -155,4 +167,3 @@ export async function verifyPaddleWebhookSignature(
 
   return hashes.some(h => timingSafeEqual(h.toLowerCase(), expectedHash.toLowerCase()));
 }
-

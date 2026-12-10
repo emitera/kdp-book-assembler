@@ -37,43 +37,26 @@ export default function SupportPage() {
     setLoading(true);
 
     try {
-      // 1. Try sending via Backend API (which inserts into DB + dispatches real email notification)
-      let submittedSuccessfully = false;
-
-      try {
-        const response = await fetch(`${API_URL}/api/support/ticket`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email,
-            subject,
-            category,
-            message,
-            userId: user?.id || null
-          })
-        });
-
-        if (response.ok) {
-          submittedSuccessfully = true;
-        }
-      } catch (apiErr) {
-        console.warn('Backend support endpoint unreachable, falling back to direct Supabase insert:', apiErr);
+      const headers = { 'Content-Type': 'application/json' };
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        headers['Authorization'] = `Bearer ${session.access_token}`;
       }
 
-      // 2. Fallback to direct Supabase insert if backend API was offline
-      if (!submittedSuccessfully) {
-        const { error: insertError } = await supabase
-          .from('support_tickets')
-          .insert({
-            user_id: user?.id || null,
-            email,
-            subject,
-            category,
-            message,
-            status: 'open'
-          });
+      const response = await fetch(`${API_URL}/api/support/ticket`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          email,
+          subject,
+          category,
+          message
+        })
+      });
 
-        if (insertError) throw insertError;
+      const respData = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(respData.error || `Server error (${response.status})`);
       }
 
       setSuccess(true);

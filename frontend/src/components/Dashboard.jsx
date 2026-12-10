@@ -51,10 +51,8 @@ export default function Dashboard() {
     isDemoMode,
     clearAll,
     purchaseProjectPass,
-    proToken,
-    oneTimeProjectPass,
+    consumeGenerationCredit,
     checkoutStatus,
-    setOneTimeProjectPass,
     user,
     userProfile,
     signOut,
@@ -121,11 +119,20 @@ export default function Dashboard() {
     purchaseProjectPass(targetEmail, provider, selectedPlan, targetAmount);
   };
 
-  const startGenerateFlow = () => {
-    if (user || !isDemoMode) {
-      executePDFGeneration(false);
+  const startGenerateFlow = async () => {
+    if (!isDemoMode) {
+      setErrorMsg('');
+      const entitlement = await consumeGenerationCredit();
+      if (entitlement.ok) {
+        executePDFGeneration(false);
+      } else {
+        setErrorMsg(entitlement.error || 'Для полного экспорта требуется активная подписка или кредит генерации.');
+        setShowOnlyPaidPlans(false);
+        setSelectedPlan('one_time');
+        setIsCheckoutModalOpen(true);
+      }
     } else {
-      // Show checkout options modal
+      // Show checkout options modal for guests and free-tier users
       setShowOnlyPaidPlans(false);
       setSelectedPlan('demo');
       setIsCheckoutModalOpen(true);
@@ -165,7 +172,8 @@ export default function Dashboard() {
         spineTextColor: spineTextColor,
         spineTextDirection: spineTextDirection,
         spineImage: spineImage,
-        hasBleed: hasBleed
+        hasBleed: hasBleed,
+        isDemoMode: demoOverride
       });
       setGenerationProgress(50);
 
@@ -442,33 +450,11 @@ export default function Dashboard() {
                   <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
                     Выберите метод оплаты:
                   </span>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      onClick={() => handleCheckoutTrigger('paypal')}
-                      className="py-3 px-4 bg-[#FFC439] hover:bg-[#E5AF30] text-[#003087] font-bold text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
-                    >
-                      PayPal
-                    </button>
-                    <button
-                      onClick={() => handleCheckoutTrigger('paddle')}
-                      className="py-3 px-4 bg-slate-900 dark:bg-slate-105 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 font-bold text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
-                    >
-                      Карта / Paddle (Apple Pay, Google Pay)
-                    </button>
-                  </div>
-                </div>
-
-                {/* Local Dev Bypass button */}
-                <div className="pt-2 flex justify-end">
                   <button
-                    onClick={() => {
-                      setOneTimeProjectPass(true);
-                      setIsCheckoutModalOpen(false);
-                    }}
-                    type="button"
-                    className="text-[11px] font-semibold text-indigo-500 hover:underline cursor-pointer"
+                    onClick={() => handleCheckoutTrigger('paddle')}
+                    className="w-full py-3 px-4 bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-slate-200 text-white dark:text-slate-900 font-bold text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5 cursor-pointer transition-all"
                   >
-                    {t('engine.skipSimulatePro', 'Skip & Simulate Pro Mode (Local bypass)')}
+                    Оплатить через Paddle (Карта, Apple Pay, Google Pay, PayPal)
                   </button>
                 </div>
               </div>

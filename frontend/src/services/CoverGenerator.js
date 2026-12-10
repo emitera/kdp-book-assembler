@@ -40,7 +40,8 @@ export class CoverGenerator {
     spineTextColor,
     spineTextDirection,
     spineImage,
-    hasBleed = true
+    hasBleed = true,
+    isDemoMode = false
   }) {
     const isFullCover = coverType === 'full';
 
@@ -305,6 +306,35 @@ export class CoverGenerator {
             rotate: rotateAngle
           });
         }
+      }
+    }
+
+    // 10. Apply Watermark in Demo Mode across both back and front cover areas
+    if (isDemoMode) {
+      const wmFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+      const watermarkText = 'DEMO MODE';
+      const fontSize = Math.min(54, Math.max(24, Math.round(trimWidthPoints * 0.11)));
+      const textWidth = wmFont.widthOfTextAtSize(watermarkText, fontSize);
+      const textHeight = wmFont.heightAtSize(fontSize);
+      const rad = Math.PI / 4; // 45 degrees
+
+      const centers = [
+        { cx: wPoints * 0.25, cy: hPoints * 0.5 },
+        { cx: wPoints * 0.75, cy: hPoints * 0.5 }
+      ];
+
+      for (const { cx, cy } of centers) {
+        const drawX = cx - (textWidth / 2) * Math.cos(rad) + (textHeight / 2) * Math.sin(rad);
+        const drawY = cy - (textWidth / 2) * Math.sin(rad) - (textHeight / 2) * Math.cos(rad);
+        page.drawText(watermarkText, {
+          x: drawX,
+          y: drawY,
+          size: fontSize,
+          font: wmFont,
+          color: rgb(0.85, 0.2, 0.2),
+          opacity: 0.22,
+          rotate: degrees(45)
+        });
       }
     }
 

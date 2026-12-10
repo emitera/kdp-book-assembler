@@ -35,7 +35,8 @@ const API_URL = import.meta.env.VITE_API_URL || 'https://kdp-backend.emitera.wor
 export default function AdminPanel() {
   const { 
     user, 
-    userProfile, 
+    userProfile,
+    isAuthLoading,
     setOneTimePassPriceUsd, 
     setMonthlyProPriceUsd, 
     setYearlySubscriptionPriceUsd,
@@ -161,9 +162,15 @@ export default function AdminPanel() {
     }
   };
 
+  const isAdminAuthorized = Boolean(user && userProfile?.role === 'admin');
+
   useEffect(() => {
-    fetchUsersAndSettings();
-  }, []);
+    if (!isAuthLoading && isAdminAuthorized) {
+      fetchUsersAndSettings();
+    } else if (!isAuthLoading) {
+      setLoading(false);
+    }
+  }, [isAuthLoading, isAdminAuthorized]);
 
   // Action: Create New User (Auth + Profile)
   const handleCreateUser = async (e) => {
@@ -514,6 +521,43 @@ export default function AdminPanel() {
     u.email?.toLowerCase().includes(searchQuery.toLowerCase()) ||
     u.id?.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  // Client-side Route Guard (Defense-in-Depth alongside Worker JWT & Role Middleware)
+  if (isAuthLoading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="w-8 h-8 text-indigo-500 animate-spin" />
+          <p className="text-sm text-slate-400">Проверка прав администратора...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAdminAuthorized) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center space-y-5 shadow-2xl">
+          <div className="inline-flex p-4 bg-rose-950/50 border border-rose-800/50 text-rose-400 rounded-2xl">
+            <Shield className="w-8 h-8" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-xl font-bold text-white">Доступ запрещён (403)</h1>
+            <p className="text-sm text-slate-400">
+              Эта страница доступна только авторизованным администраторам Birdy Pages.
+            </p>
+          </div>
+          <a
+            href="/"
+            className="inline-flex items-center justify-center gap-2 w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm rounded-xl transition"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Вернуться на главную</span>
+          </a>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans p-6 md:p-10">
