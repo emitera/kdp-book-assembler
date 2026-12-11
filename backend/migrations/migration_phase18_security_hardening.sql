@@ -4,6 +4,11 @@
 -- Addresses: C-04, C-05, H-03, H-04, M-04
 -- ==============================================================================
 
+-- 0. Ensure required columns exist on public.profiles before updating trigger functions
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS has_lifetime_access BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS subscription_id TEXT;
+
 -- 1. Harden SECURITY DEFINER functions with explicit search_path
 CREATE OR REPLACE FUNCTION public.is_admin()
 RETURNS BOOLEAN

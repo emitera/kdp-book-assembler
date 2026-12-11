@@ -1019,7 +1019,11 @@ app.post('/api/admin/create-user', async (c) => {
     });
 
     if (authError || !authData.user) {
-      return c.json({ error: authError?.message || 'Failed to create user in Auth' }, 400);
+      const rawMsg = authError?.message && authError.message !== '{}'
+        ? authError.message
+        : `Supabase Auth error (HTTP ${(authError as any)?.status || 500}): check database trigger/columns on public.profiles`;
+      console.error('[Admin Create User] Auth error:', authError);
+      return c.json({ error: rawMsg }, 400);
     }
 
     const userId = authData.user.id;
